@@ -55,39 +55,6 @@ class DoublePress(private val context: Context) {
     }
 }
 
-/** Wspolny detektor dwukrotnego nacisniecia zasilania. */
-class DoublePress(private val context: Context) {
-    private var last = 0L
-    private val receiver = object : BroadcastReceiver() {
-        override fun onReceive(c: Context, intent: Intent) {
-            val now = SystemClock.elapsedRealtime()
-            if (last != 0L && now - last < 1200L) {
-                last = 0L
-                val i = Intent(context, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                try { context.startActivity(i) } catch (_: Exception) {}
-            } else {
-                last = now
-            }
-        }
-    }
-    private var on = false
-    fun start() {
-        if (on) return
-        on = true
-        val f = IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_OFF)
-            addAction(Intent.ACTION_SCREEN_ON)
-        }
-        context.registerReceiver(receiver, f)
-    }
-    fun stop() {
-        if (!on) return
-        on = false
-        try { context.unregisterReceiver(receiver) } catch (_: Exception) {}
-    }
-}
-
 /** Nasluch slowa wywolawczego (Vosk, offline). Dziala w tle takze przy zablokowanym ekranie. */
 class PowerService : Service() {
     private var model: Model? = null
