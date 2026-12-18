@@ -30,6 +30,7 @@ class MainActivity : Activity() {
     private lateinit var urlField: EditText
     private lateinit var tokenField: EditText
     private lateinit var claudeField: EditText
+    private lateinit var wakeField: EditText
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private val executor = Executors.newSingleThreadExecutor()
@@ -55,8 +56,12 @@ class MainActivity : Activity() {
         answer = TextView(this).apply { textSize = 18f; setPadding(0, 32, 0, 32) }
         val talk = Button(this).apply { text = "MÓW"; textSize = 24f; setOnClickListener { listen() } }
         val power = Button(this).apply {
-            text = "Włącz: 2x zasilanie"
+            text = "Włącz słowo wywoławcze"
             setOnClickListener { enablePowerTrigger() }
+        }
+        val model = Button(this).apply {
+            text = "Wczytaj model z Pobranych"
+            setOnClickListener { importModel() }
         }
         val toggle = Button(this).apply {
             text = "Ustawienia"
@@ -77,6 +82,10 @@ class MainActivity : Activity() {
             hint = "Agent Claude (puste = tylko komendy lokalne)"
             setText(prefs.getString("claude", "conversation.claude_most"))
         }
+        wakeField = EditText(this).apply {
+            hint = "Słowo wywoławcze (domyślnie: asystent)"
+            setText(prefs.getString("wake", ""))
+        }
         val save = Button(this).apply {
             text = "Zapisz"
             setOnClickListener {
@@ -84,6 +93,7 @@ class MainActivity : Activity() {
                     .putString("url", urlField.text.toString().trim())
                     .putString("token", tokenField.text.toString().trim())
                     .putString("claude", claudeField.text.toString().trim())
+                    .putString("wake", wakeField.text.toString().trim().lowercase())
                     .apply()
                 settingsBox.visibility = View.GONE
                 status.text = "Zapisano"
@@ -92,9 +102,9 @@ class MainActivity : Activity() {
         settingsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = if (prefs.getString("token", "").isNullOrEmpty()) View.VISIBLE else View.GONE
-            addView(urlField); addView(tokenField); addView(claudeField); addView(save)
+            addView(urlField); addView(tokenField); addView(claudeField); addView(wakeField); addView(save)
         }
-        root.addView(status); root.addView(answer); root.addView(talk); root.addView(power)
+        root.addView(status); root.addView(answer); root.addView(talk); root.addView(power); root.addView(model)
         root.addView(toggle); root.addView(settingsBox)
         setContentView(root)
 
@@ -117,7 +127,49 @@ class MainActivity : Activity() {
         }
         prefs.edit().putBoolean("power", true).apply()
         startPowerService(this)
-        status.text = "2x zasilanie włączone"
+        status.text = "Słowo wywoławcze włączone. Jeśli nic się nie dzieje, sprawdź model (przycisk poniżej)."
+        status.postDelayed({
+            val err = prefs.getString("wake_error", "").orEmpty()
+            if (err.isNotEmpty()) status.text = "Błąd: $err"
+            else status.text = "Nasłuchuję słowa „${prefs.getString("wake", "").orEmpty().ifEmpty { "asystent" }}”"
+        }, 6000)
+    }
+
+    private fun importModel() {
+        status.text = "Wczytuję model (to potrwa chwilę)…"
+        executor.execute {
+            try {
+                val zip = java.io.File(
+                    android.os.Environment.getExternalStoragePublicDirectory(
+                        android.os.Environment.DIRECTORY_DOWNLOADS
+                    ),
+                    "vosk-model-small-pl-0.22.zip"
+                )
+                if (!zip.exists()) throw Exception("Brak pliku ${zip.absolutePath}")
+                val dir = java.io.File(filesDir, "vosk")
+                dir.deleteRecursively()
+                dir.mkdirs()
+                java.util.zip.ZipInputStream(zip.inputStream().buffered()).use { zin ->
+                    var e = zin.nextEntry
+                    while (e != null) {
+                        val out = java.io.File(dir, e.name)
+                        if (!out.canonicalPath.startsWith(dir.canonicalPath)) throw Exception("Zły plik w zip")
+                        if (e.isDirectory) out.mkdirs()
+                        else {
+                            out.parentFile?.mkdirs()
+                            out.outputStream().use { zin.copyTo(it) }
+                        }
+                        e = zin.nextEntry
+                    }
+                }
+                runOnUiThread {
+                    status.text = "Model wczytany. Dotknij „Włącz słowo wywoławcze”."
+                    stopService(Intent(this, PowerService::class.java))
+                }
+            } catch (e: Exception) {
+                runOnUiThread { status.text = "Błąd modelu: ${e.message}" }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -126,6 +178,7 @@ class MainActivity : Activity() {
     }
 
     private fun listen() {
+        PowerService.pauseWake()
         if (Build.VERSION.SDK_INT >= 23 &&
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -134,6 +187,7 @@ class MainActivity : Activity() {
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             status.text = "Telefon nie ma usługi rozpoznawania mowy"
+            PowerService.resumeWake()
             return
         }
         recognizer?.destroy()
@@ -146,9 +200,13 @@ class MainActivity : Activity() {
             override fun onEndOfSpeech() { status.text = "Przetwarzam…" }
             override fun onPartialResults(partialResults: Bundle?) {}
             override fun onEvent(eventType: Int, params: Bundle?) {}
-            override fun onError(error: Int) { status.text = "Nie usłyszałem (kod $error). Dotknij MÓW." }
+            override fun onError(error: Int) {
+                status.text = "Nie usłyszałem (kod $error). Dotknij MÓW."
+                PowerService.resumeWake()
+            }
             override fun onResults(results: Bundle?) {
                 val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                PowerService.resumeWake()
                 if (text.isNullOrBlank()) status.text = "Nic nie rozpoznano" else send(text)
             }
         })
@@ -209,6 +267,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        PowerService.resumeWake()
         recognizer?.destroy()
         tts?.shutdown()
         super.onDestroy()

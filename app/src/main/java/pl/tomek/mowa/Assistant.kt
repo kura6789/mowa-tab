@@ -16,7 +16,7 @@ class MowaInteractionService : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
         val prefs = getSharedPreferences("mowa", MODE_PRIVATE)
-        if (prefs.getBoolean("power", false)) {
+        if (prefs.getBoolean("doublepress", false)) {
             detector = DoublePress(applicationContext).also { it.start() }
         }
     }
