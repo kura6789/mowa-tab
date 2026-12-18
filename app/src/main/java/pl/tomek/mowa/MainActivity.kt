@@ -11,6 +11,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -45,7 +46,15 @@ class MainActivity : Activity() {
         )
         prefs = getSharedPreferences("mowa", MODE_PRIVATE)
         tts = TextToSpeech(this) { code ->
-            if (code == TextToSpeech.SUCCESS) tts?.setLanguage(Locale("pl", "PL"))
+            if (code == TextToSpeech.SUCCESS) {
+                tts?.setLanguage(Locale("pl", "PL"))
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) { runOnUiThread { PowerService.resumeWake() } }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) { runOnUiThread { PowerService.resumeWake() } }
+                })
+            }
         }
 
         val root = LinearLayout(this).apply {
@@ -58,6 +67,14 @@ class MainActivity : Activity() {
         val power = Button(this).apply {
             text = "Włącz słowo wywoławcze"
             setOnClickListener { enablePowerTrigger() }
+        }
+        val off = Button(this).apply {
+            text = "Wyłącz nasłuch"
+            setOnClickListener {
+                prefs.edit().putBoolean("power", false).apply()
+                stopService(Intent(this@MainActivity, PowerService::class.java))
+                status.text = "Nasłuch wyłączony"
+            }
         }
         val toggle = Button(this).apply {
             text = "Ustawienia"
@@ -100,7 +117,7 @@ class MainActivity : Activity() {
             visibility = if (prefs.getString("token", "").isNullOrEmpty()) View.VISIBLE else View.GONE
             addView(urlField); addView(tokenField); addView(claudeField); addView(wakeField); addView(save)
         }
-        root.addView(status); root.addView(answer); root.addView(talk); root.addView(power)
+        root.addView(status); root.addView(answer); root.addView(talk); root.addView(power); root.addView(off)
         root.addView(toggle); root.addView(settingsBox)
         setContentView(root)
 
@@ -165,8 +182,10 @@ class MainActivity : Activity() {
             }
             override fun onResults(results: Bundle?) {
                 val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                PowerService.resumeWake()
-                if (text.isNullOrBlank()) status.text = "Nic nie rozpoznano" else send(text)
+                if (text.isNullOrBlank()) {
+                    status.text = "Nic nie rozpoznano"
+                    PowerService.resumeWake()
+                } else send(text)
             }
         })
         recognizer = r
@@ -206,7 +225,10 @@ class MainActivity : Activity() {
                     }
                 }
             } catch (e: Exception) {
-                runOnUiThread { status.text = "Błąd: ${e.message}" }
+                runOnUiThread {
+                    status.text = "Błąd: ${e.message}"
+                    PowerService.resumeWake()
+                }
             }
         }
     }
