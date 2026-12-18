@@ -15,12 +15,11 @@ import android.os.SystemClock
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
-import org.json.JSONObject
-import org.vosk.Model
-import org.vosk.Recognizer
-import org.vosk.android.RecognitionListener
-import org.vosk.android.SpeechService
-import java.io.File
+import android.media.AudioManager
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 
 /** Wspolny detektor dwukrotnego nacisniecia zasilania. */
 class DoublePress(private val context: Context) {
@@ -55,13 +54,12 @@ class DoublePress(private val context: Context) {
     }
 }
 
-/** Nasluch slowa wywolawczego (Vosk, offline). Dziala w tle takze przy zablokowanym ekranie. */
+/** Nasluch slowa wywolawczego: rozpoznawanie mowy Google w petli. Dziala w tle takze przy zablokowanym ekranie. */
 class PowerService : Service() {
-    private var model: Model? = null
-    private var recognizer: Recognizer? = null
-    private var speech: SpeechService? = null
+    private var recognizer: SpeechRecognizer? = null
     private var wl: PowerManager.WakeLock? = null
-    private var fired = false
+    private var active = false
+    private var muted = false
     private val main = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
@@ -88,82 +86,103 @@ class PowerService : Service() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mowa:wake").also { it.acquire() }
         instance = this
-        Thread {
-            loadModel()
-            main.post { startWake() }
-        }.start()
+        getSharedPreferences("mowa", MODE_PRIVATE).edit().putString("wake_error", "").apply()
+        startWake()
     }
 
-    private fun setError(msg: String) {
-        getSharedPreferences("mowa", MODE_PRIVATE).edit().putString("wake_error", msg).apply()
-    }
-
-    private fun loadModel() {
-        val dir = File(filesDir, "vosk")
-        val root = if (File(dir, "am").exists()) dir
-        else dir.listFiles()?.firstOrNull { File(it, "am").exists() }
-        if (root == null) { setError("Brak modelu. Wczytaj model w aplikacji."); return }
-        try {
-            model = Model(root.absolutePath)
-            setError("")
-        } catch (e: Throwable) {
-            setError("Model: ${e.message ?: e}")
-        }
-    }
-
-    @Synchronized
-    fun startWake() {
-        if (speech != null) return
-        val m = model ?: return
-        val word = getSharedPreferences("mowa", MODE_PRIVATE)
+    private fun word(): String =
+        getSharedPreferences("mowa", MODE_PRIVATE)
             .getString("wake", "").orEmpty().trim().lowercase().ifEmpty { "asystent" }
+
+    private fun setMute(on: Boolean) {
+        if (muted == on) return
+        muted = on
         try {
-            fired = false
-            val rec = Recognizer(m, 16000f, "[\"$word\", \"[unk]\"]")
-            recognizer = rec
-            val sp = SpeechService(rec, 16000f)
-            speech = sp
-            sp.startListening(object : RecognitionListener {
-                private fun check(json: String, key: String) {
-                    if (fired) return
-                    val t = try { JSONObject(json).optString(key) } catch (_: Exception) { "" }
-                    if (t.contains(word)) {
-                        fired = true
-                        main.post { fire() }
-                    }
-                }
-                override fun onPartialResult(hypothesis: String?) { hypothesis?.let { check(it, "partial") } }
-                override fun onResult(hypothesis: String?) { hypothesis?.let { check(it, "text") } }
-                override fun onFinalResult(hypothesis: String?) {}
-                override fun onError(exception: Exception?) { setError("Mikrofon: ${exception?.message}") }
-                override fun onTimeout() {}
-            })
-        } catch (e: Throwable) {
-            speech = null
-            setError("Nasłuch: ${e.message ?: e}")
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            @Suppress("DEPRECATION")
+            am.setStreamMute(AudioManager.STREAM_MUSIC, on)
+        } catch (_: Throwable) {}
+    }
+
+    fun startWake() {
+        if (active) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            getSharedPreferences("mowa", MODE_PRIVATE).edit()
+                .putString("wake_error", "Brak usługi rozpoznawania mowy Google").apply()
+            return
         }
+        active = true
+        setMute(true)
+        listenOnce()
+    }
+
+    private fun listenOnce() {
+        if (!active) return
+        recognizer?.destroy()
+        val r = SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer = r
+        val w = word()
+        fun hit(b: Bundle?): Boolean {
+            val l = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+            return l.any { it.lowercase().contains(w) }
+        }
+        r.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+            override fun onPartialResults(partialResults: Bundle?) {
+                if (hit(partialResults)) fire()
+            }
+            override fun onResults(results: Bundle?) {
+                if (hit(results)) fire() else again(150)
+            }
+            override fun onError(error: Int) {
+                when (error) {
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> again(3000)
+                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> again(150)
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                    SpeechRecognizer.ERROR_SERVER -> again(5000)
+                    else -> again(1500)
+                }
+            }
+        })
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pl-PL")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+        }
+        try { r.startListening(i) } catch (_: Throwable) { again(2000) }
+    }
+
+    private fun again(delayMs: Long) {
+        if (!active) return
+        main.postDelayed({ listenOnce() }, delayMs)
     }
 
     private fun fire() {
+        if (!active) return
         stopWake()
         val i = Intent(applicationContext, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         try { startActivity(i) } catch (_: Exception) {}
     }
 
-    @Synchronized
     fun stopWake() {
-        try { speech?.stop(); speech?.shutdown() } catch (_: Throwable) {}
-        try { recognizer?.close() } catch (_: Throwable) {}
-        speech = null
+        active = false
+        main.removeCallbacksAndMessages(null)
+        try { recognizer?.cancel(); recognizer?.destroy() } catch (_: Throwable) {}
         recognizer = null
+        setMute(false)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
 
     override fun onDestroy() {
         stopWake()
-        try { model?.close() } catch (_: Throwable) {}
         try { if (wl?.isHeld == true) wl?.release() } catch (_: Throwable) {}
         instance = null
         super.onDestroy()
@@ -173,7 +192,7 @@ class PowerService : Service() {
 
     companion object {
         var instance: PowerService? = null
-        /** Mikrofon moze miec naraz tylko jedna aplikacja: wstrzymaj nasluch na czas rozpoznawania. */
+        /** Mikrofon moze miec naraz tylko jedna aplikacja: wstrzymaj nasluch na czas rozpoznawania komendy. */
         fun pauseWake() { instance?.stopWake() }
         fun resumeWake() { instance?.startWake() }
     }

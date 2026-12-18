@@ -59,10 +59,6 @@ class MainActivity : Activity() {
             text = "Włącz słowo wywoławcze"
             setOnClickListener { enablePowerTrigger() }
         }
-        val model = Button(this).apply {
-            text = "Wczytaj model z Pobranych"
-            setOnClickListener { importModel() }
-        }
         val toggle = Button(this).apply {
             text = "Ustawienia"
             setOnClickListener {
@@ -104,7 +100,7 @@ class MainActivity : Activity() {
             visibility = if (prefs.getString("token", "").isNullOrEmpty()) View.VISIBLE else View.GONE
             addView(urlField); addView(tokenField); addView(claudeField); addView(wakeField); addView(save)
         }
-        root.addView(status); root.addView(answer); root.addView(talk); root.addView(power); root.addView(model)
+        root.addView(status); root.addView(answer); root.addView(talk); root.addView(power)
         root.addView(toggle); root.addView(settingsBox)
         setContentView(root)
 
@@ -127,49 +123,12 @@ class MainActivity : Activity() {
         }
         prefs.edit().putBoolean("power", true).apply()
         startPowerService(this)
-        status.text = "Słowo wywoławcze włączone. Jeśli nic się nie dzieje, sprawdź model (przycisk poniżej)."
+        status.text = "Słowo wywoławcze włączone. Po chwili powinien pojawić się komunikat o nasłuchiwaniu."
         status.postDelayed({
             val err = prefs.getString("wake_error", "").orEmpty()
             if (err.isNotEmpty()) status.text = "Błąd: $err"
             else status.text = "Nasłuchuję słowa „${prefs.getString("wake", "").orEmpty().ifEmpty { "asystent" }}”"
         }, 6000)
-    }
-
-    private fun importModel() {
-        status.text = "Wczytuję model (to potrwa chwilę)…"
-        executor.execute {
-            try {
-                val zip = java.io.File(
-                    android.os.Environment.getExternalStoragePublicDirectory(
-                        android.os.Environment.DIRECTORY_DOWNLOADS
-                    ),
-                    "vosk-model-small-pl-0.22.zip"
-                )
-                if (!zip.exists()) throw Exception("Brak pliku ${zip.absolutePath}")
-                val dir = java.io.File(filesDir, "vosk")
-                dir.deleteRecursively()
-                dir.mkdirs()
-                java.util.zip.ZipInputStream(zip.inputStream().buffered()).use { zin ->
-                    var e = zin.nextEntry
-                    while (e != null) {
-                        val out = java.io.File(dir, e.name)
-                        if (!out.canonicalPath.startsWith(dir.canonicalPath)) throw Exception("Zły plik w zip")
-                        if (e.isDirectory) out.mkdirs()
-                        else {
-                            out.parentFile?.mkdirs()
-                            out.outputStream().use { zin.copyTo(it) }
-                        }
-                        e = zin.nextEntry
-                    }
-                }
-                runOnUiThread {
-                    status.text = "Model wczytany. Dotknij „Włącz słowo wywoławcze”."
-                    stopService(Intent(this, PowerService::class.java))
-                }
-            } catch (e: Exception) {
-                runOnUiThread { status.text = "Błąd modelu: ${e.message}" }
-            }
-        }
     }
 
     override fun onNewIntent(intent: Intent) {
